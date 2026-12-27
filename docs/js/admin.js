@@ -16,7 +16,7 @@ async function api(path, opts = {}) {
     body: opts.body && !(opts.body instanceof FormData) ? JSON.stringify(opts.body) : opts.body,
   });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 403 && me?.is_admin) { me = null; boot(); }
+  if (res.status === 403 && me?.is_admin && data.code !== 'PASSWORD_CHANGE_REQUIRED') { me = null; boot(); }
   if (!res.ok) throw new Error(data.error || 'Something went wrong');
   return data;
 }
@@ -39,10 +39,10 @@ function renderLogin(error = '') {
       <h1>Welcome back, boss 👋</h1>
       <p class="sub">Log in to manage orders, products and customers.</p>
       ${error ? `<div class="form-error">${esc(error)}</div>` : ''}
-      <div class="field"><label>Email</label><input id="lEmail" type="email" placeholder="admin@mykala.store"></div>
-      <div class="field"><label>Password</label><input id="lPass" type="password" placeholder="••••••••"></div>
+      <div class="field"><label>Email</label><input id="lEmail" type="email" placeholder="you@yourstore.com" autocomplete="username"></div>
+      <div class="field"><label>Password</label><input id="lPass" type="password" placeholder="••••••••" autocomplete="current-password"></div>
       <button class="btn btn-dark" id="lBtn" style="width:100%">Log in to dashboard</button>
-      <div class="login-hint">Demo credentials — <code>admin@mykala.store</code> / <code>admin123</code>. Change the password after first login by updating your user from the Customers screen isn't needed — keep this secret!</div>
+      <div class="login-hint">Forgot the password? Set <code>ADMIN_PASSWORD</code> in the server environment, or reset it from the store's database.</div>
     </div>
   </div>`;
   const go = async () => {
@@ -52,6 +52,7 @@ function renderLogin(error = '') {
       const { user } = await api('/api/auth/login', { method: 'POST', body: { email: $('#lEmail').value, password: $('#lPass').value } });
       if (!user.is_admin) return renderLogin('This account does not have admin access.');
       me = user;
+      if (me.must_change_password) return renderForcePassword();
       renderShell();
     } catch (e) {
       renderLogin(e.message);
@@ -59,6 +60,60 @@ function renderLogin(error = '') {
   };
   $('#lBtn').onclick = go;
   $('#lPass').addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+}
+
+/* ============ password ============ */
+function passwordFormHtml(p) {
+  return `
+      <div class="form-error" id="${p}Err" style="display:none"></div>
+      <div class="field"><label>Current password</label><input id="${p}Cur" type="password" autocomplete="current-password"></div>
+      <div class="field"><label>New password</label><input id="${p}New" type="password" autocomplete="new-password" placeholder="At least 12 characters"></div>
+      <div class="field"><label>Confirm new password</label><input id="${p}Again" type="password" autocomplete="new-password"></div>
+      <button class="btn btn-green" id="${p}Save">Update password</button>`;
+}
+
+function wirePasswordForm(p, root, onDone) {
+  const err = $('#' + p + 'Err', root);
+  $('#' + p + 'Save', root).onclick = async () => {
+    err.style.display = 'none';
+    const cur = $('#' + p + 'Cur', root).value;
+    const next = $('#' + p + 'New', root).value;
+    if (next !== $('#' + p + 'Again', root).value) {
+      err.textContent = 'The new passwords do not match.';
+      err.style.display = 'block';
+      return;
+    }
+    try {
+      const { user } = await api('/api/auth/password', { method: 'POST', body: { current_password: cur, new_password: next } });
+      me = user;
+      toast('Password updated ✓');
+      onDone && onDone();
+    } catch (e) {
+      err.textContent = e.message;
+      err.style.display = 'block';
+    }
+  };
+}
+
+function renderForcePassword() {
+  document.body.style.background = '';
+  $('#adminRoot').innerHTML = `
+  <div class="admin-login">
+    <div class="login-card">
+      <div class="logo">mykala<span>.</span>admin</div>
+      <h1>Set a new password</h1>
+      <p class="sub">This admin account is still using a password generated on first run. Pick your own before managing the store — other sessions will be signed out.</p>
+      ${passwordFormHtml('fp')}
+      <div class="login-hint" style="margin-top:18px">Signed in as <b>${esc(me.email)}</b> · <a href="#" id="fpOut">Log out</a></div>
+    </div>
+  </div>`;
+  wirePasswordForm('fp', document, () => { me.must_change_password = false; renderShell(); });
+  $('#fpOut').onclick = async (e) => {
+    e.preventDefault();
+    try { await api('/api/auth/logout', { method: 'POST' }); } catch (_) {}
+    me = null;
+    boot();
+  };
 }
 
 /* ============ shell ============ */
@@ -381,7 +436,13 @@ async function viewSettings(main) {
       <div class="field"><label>Payee name shown to customers</label><input id="sName" value="${esc(s.upi_name)}"></div>
       <div class="field"><label>Payment instructions shown at checkout</label><textarea id="sNote">${esc(s.store_note)}</textarea></div>
       <button class="btn btn-green" id="sSave">Save settings</button>
+    </div>
+    <div class="card" style="max-width:620px;margin-top:22px">
+      <h2>Admin password</h2>
+      <p class="td-muted" style="margin-bottom:18px">Use at least 12 characters. Changing it signs out every other device.</p>
+      ${passwordFormHtml('pw')}
     </div>`;
+  wirePasswordForm('pw', main);
   $('#sSave', main).onclick = async () => {
     try {
       await api('/api/admin/settings', { method: 'PUT', body: { upi_id: $('#sUpi', main).value, upi_name: $('#sName', main).value, store_note: $('#sNote', main).value } });
@@ -398,7 +459,10 @@ async function boot() {
     const r = await api('/api/auth/me');
     me = r.user;
   } catch (_) { me = null; }
-  if (me && me.is_admin) renderShell();
+  if (me && me.is_admin) {
+    if (me.must_change_password) return renderForcePassword();
+    renderShell();
+  }
   else renderLogin();
 }
 boot();

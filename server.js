@@ -5,14 +5,42 @@ const crypto = require('crypto');
 const multer = require('multer');
 const bcrypt = require('bcryptjs');
 
+// Load .env if it exists (Node 20.12+ has this built in — no dotenv dependency).
+// Must happen before ./db is required, because db.js seeds the admin account from env.
+const ENV_FILE = path.join(__dirname, '.env');
+if (fs.existsSync(ENV_FILE)) {
+  try {
+    process.loadEnvFile(ENV_FILE);
+  } catch (err) {
+    console.warn('MyKala: could not load .env —', err.message);
+  }
+}
+
 const db = require('./db');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const SESSION_DAYS = Math.max(1, parseInt(process.env.SESSION_DAYS, 10) || 30);
+
+app.set('trust proxy', process.env.TRUST_PROXY === '0' ? false : 1);
+app.disable('x-powered-by');
 
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true }));
-app.disable('x-powered-by');
+
+// ---------- security headers ----------
+// X-Frame-Options is intentionally omitted so the app can be previewed inside
+// an embedded browser pane; add `X-Frame-Options: DENY` + CSP in front of it
+// (nginx/caddy/Render) if you don't need that.
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+  if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+  }
+  next();
+});
 
 // ---------- static ----------
 app.use(express.static(path.join(__dirname, 'public')));
@@ -21,7 +49,7 @@ for (const sub of ['products', 'payments']) {
   const d = path.join(UPLOAD_DIR, sub);
   if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
 }
-app.use('/uploads', express.static(UPLOAD_DIR));
+app.use('/uploads/products', express.static(path.join(UPLOAD_DIR, 'products'), { maxAge: '7d' }));
 
 // ---------- multer ----------
 const IMAGE_TYPES = /^image\/(jpeg|jpg|png|webp)$/;
@@ -54,7 +82,22 @@ function setSetting(key, value) {
   db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
 }
 
-const COOKIE_OPTS = { httpOnly: true, sameSite: 'lax', path: '/' };
+// ---------- sessions & cookies ----------
+function isSecure(req) {
+  return req.secure || req.headers['x-forwarded-proto'] === 'https';
+}
+
+function setSessionCookie(req, res, token) {
+  const parts = [
+    `mk_session=${token}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${SESSION_DAYS * 24 * 60 * 60}`,
+  ];
+  if (isSecure(req)) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
 
 function parseCookies(req) {
   const out = {};
@@ -72,12 +115,23 @@ app.use((req, res, next) => {
   req.user = null;
   if (token) {
     const row = db.prepare(
-      'SELECT u.id, u.name, u.email, u.phone, u.is_admin FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?'
-    ).get(token);
-    if (row) req.user = row;
+      `SELECT u.id, u.name, u.email, u.phone, u.is_admin, u.must_change_password
+         FROM sessions s JOIN users u ON u.id = s.user_id
+        WHERE s.token = ? AND s.created_at >= datetime('now', ?)`
+    ).get(token, `-${SESSION_DAYS} days`);
+    if (row) {
+      req.user = { ...row, is_admin: !!row.is_admin, must_change_password: !!row.must_change_password };
+    } else {
+      db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    }
   }
   next();
 });
+
+// drop sessions that have aged out (cheap, runs at most once an hour)
+setInterval(() => {
+  try { db.prepare(`DELETE FROM sessions WHERE created_at < datetime('now', ?)`).run(`-${SESSION_DAYS} days`); } catch (_) {}
+}, 60 * 60 * 1000).unref();
 
 function requireLogin(req, res, next) {
   if (!req.user) return res.status(401).json({ error: 'Please log in first' });
@@ -85,11 +139,37 @@ function requireLogin(req, res, next) {
 }
 function requireAdmin(req, res, next) {
   if (!req.user || !req.user.is_admin) return res.status(403).json({ error: 'Admin access required' });
+  if (req.user.must_change_password) {
+    return res.status(403).json({
+      error: 'Set a new password before using the admin panel',
+      code: 'PASSWORD_CHANGE_REQUIRED',
+    });
+  }
   next();
 }
 
+// Payment screenshots are private: customers see their own, admins see all.
+app.get('/uploads/payments/:file', (req, res) => {
+  const name = path.basename(req.params.file);
+  if (!req.user) return res.status(401).json({ error: 'Please log in to view payment proof' });
+  const rel = '/uploads/payments/' + name;
+  const owns = db.prepare('SELECT id FROM orders WHERE payment_screenshot = ? AND user_id = ?').get(rel, req.user.id);
+  if (!req.user.is_admin && !owns) return res.status(403).json({ error: 'Not allowed' });
+  const file = path.join(UPLOAD_DIR, 'payments', name);
+  if (!fs.existsSync(file)) return res.status(404).json({ error: 'Not found' });
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.sendFile(file);
+});
+
 function publicUser(u) {
-  return { id: u.id, name: u.name, email: u.email, phone: u.phone, is_admin: !!u.is_admin };
+  return {
+    id: u.id,
+    name: u.name,
+    email: u.email,
+    phone: u.phone,
+    is_admin: !!u.is_admin,
+    must_change_password: !!u.must_change_password,
+  };
 }
 
 function makeOrderNo() {
@@ -99,20 +179,55 @@ function makeOrderNo() {
 const ORDER_STATUSES = ['pending', 'confirmed', 'shipped', 'delivered', 'cancelled'];
 
 // ---------- auth ----------
+const MIN_PASSWORD = 8;
+const MIN_ADMIN_PASSWORD = 12;
+const DUMMY_HASH = bcrypt.hashSync('mykala-timing-equaliser', 10);
+
+// naive in-memory brute-force guard: 8 failed logins per IP per 15 minutes
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILS = 8;
+const loginFails = new Map();
+
+function loginKey(req) {
+  return String(req.ip || req.socket.remoteAddress || 'unknown');
+}
+function loginBlockedFor(key) {
+  const rec = loginFails.get(key);
+  if (!rec) return 0;
+  if (Date.now() > rec.resetAt) { loginFails.delete(key); return 0; }
+  return rec.count >= LOGIN_MAX_FAILS ? Math.ceil((rec.resetAt - Date.now()) / 1000) : 0;
+}
+function noteLoginFailure(key) {
+  const now = Date.now();
+  const rec = loginFails.get(key);
+  if (!rec || now > rec.resetAt) loginFails.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+  else rec.count += 1;
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of loginFails) if (now > v.resetAt) loginFails.delete(k);
+}, LOGIN_WINDOW_MS).unref();
+
+function startSession(req, res, userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  db.prepare('INSERT INTO sessions (token, user_id) VALUES (?, ?)').run(token, userId);
+  setSessionCookie(req, res, token);
+}
+
 app.post('/api/auth/signup', (req, res) => {
   const { name, email, password, phone } = req.body || {};
   if (!name || !email || !password) return res.status(400).json({ error: 'Name, email and password are required' });
-  if (String(password).length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  if (String(password).length < MIN_PASSWORD) return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD} characters` });
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'Please enter a valid email address' });
-  if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
+  const cleanEmail = String(email).trim().toLowerCase();
+  if (db.prepare('SELECT id FROM users WHERE email = ?').get(cleanEmail)) {
     return res.status(409).json({ error: 'An account with this email already exists. Try logging in.' });
   }
+  // accounts created here are always customers — is_admin is never taken from the request body
   const hash = bcrypt.hashSync(String(password), 10);
   const info = db.prepare('INSERT INTO users (name, email, phone, password_hash) VALUES (?, ?, ?, ?)')
-    .run(name.trim(), email.trim().toLowerCase(), (phone || '').trim(), hash);
-  const token = crypto.randomBytes(24).toString('hex');
-  db.prepare('INSERT INTO sessions (token, user_id) VALUES (?, ?)').run(token, info.lastInsertRowid);
-  res.setHeader('Set-Cookie', `mk_session=${token}; ${Object.entries(COOKIE_OPTS).map(([k, v]) => `${k}=${v}`).join('; ')}`);
+    .run(String(name).trim(), cleanEmail, String(phone || '').trim(), hash);
+  startSession(req, res, info.lastInsertRowid);
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(info.lastInsertRowid);
   res.json({ user: publicUser(user) });
 });
@@ -120,25 +235,65 @@ app.post('/api/auth/signup', (req, res) => {
 app.post('/api/auth/login', (req, res) => {
   const { email, password } = req.body || {};
   if (!email || !password) return res.status(400).json({ error: 'Email and password are required' });
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(String(email).trim());
-  if (!user || !bcrypt.compareSync(String(password), user.password_hash)) {
+
+  const key = loginKey(req);
+  const wait = loginBlockedFor(key);
+  if (wait) {
+    res.setHeader('Retry-After', String(wait));
+    return res.status(429).json({ error: `Too many failed attempts. Try again in ${Math.ceil(wait / 60)} minute(s).` });
+  }
+
+  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(String(email).trim().toLowerCase());
+  const ok = user
+    ? bcrypt.compareSync(String(password), user.password_hash)
+    : (bcrypt.compareSync(String(password), DUMMY_HASH), false);
+
+  if (!ok) {
+    noteLoginFailure(key);
     return res.status(401).json({ error: 'Wrong email or password' });
   }
-  const token = crypto.randomBytes(24).toString('hex');
-  db.prepare('INSERT INTO sessions (token, user_id) VALUES (?, ?)').run(token, user.id);
-  res.setHeader('Set-Cookie', `mk_session=${token}; ${Object.entries(COOKIE_OPTS).map(([k, v]) => `${k}=${v}`).join('; ')}`);
+
+  loginFails.delete(key);
+  db.prepare("DELETE FROM sessions WHERE user_id = ? AND created_at < datetime('now', ?)").run(user.id, `-${SESSION_DAYS} days`);
+  startSession(req, res, user.id);
   res.json({ user: publicUser(user) });
 });
 
 app.post('/api/auth/logout', (req, res) => {
   const token = parseCookies(req).mk_session;
   if (token) db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
-  res.setHeader('Set-Cookie', 'mk_session=; Path=/; Max-Age=0');
+  res.setHeader('Set-Cookie', 'mk_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
   res.json({ ok: true });
 });
 
 app.get('/api/auth/me', (req, res) => {
-  res.json({ user: req.user });
+  res.json({ user: req.user ? publicUser(req.user) : null });
+});
+
+// change own password (works for customers and admins; clears the forced-change flag)
+app.post('/api/auth/password', requireLogin, (req, res) => {
+  const { current_password, new_password } = req.body || {};
+  if (!current_password || !new_password) {
+    return res.status(400).json({ error: 'Current password and new password are required' });
+  }
+  const min = req.user.is_admin ? MIN_ADMIN_PASSWORD : MIN_PASSWORD;
+  if (String(new_password).length < min) {
+    return res.status(400).json({ error: `New password must be at least ${min} characters` });
+  }
+  if (String(new_password) === String(current_password)) {
+    return res.status(400).json({ error: 'Choose a password you have not used before' });
+  }
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  if (!user || !bcrypt.compareSync(String(current_password), user.password_hash)) {
+    return res.status(401).json({ error: 'Your current password is not correct' });
+  }
+  db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?')
+    .run(bcrypt.hashSync(String(new_password), 10), user.id);
+  // kick every other device/session off this account
+  const token = parseCookies(req).mk_session || '';
+  db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(user.id, token);
+  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+  res.json({ ok: true, user: publicUser(fresh) });
 });
 
 // ---------- products (public) ----------
@@ -171,7 +326,14 @@ app.get('/api/settings', (req, res) => {
 function orderOut(o) {
   let items = [];
   try { items = JSON.parse(o.items_json); } catch (_) {}
-  return { ...o, items, has_screenshot: !!o.payment_screenshot };
+  // Never hand the screenshot path to the storefront — only admins get it (adminOrderOut).
+  const { payment_screenshot, ...rest } = o;
+  return { ...rest, items, has_screenshot: !!payment_screenshot };
+}
+
+// admin-only: includes the private screenshot URL so the panel can render it
+function adminOrderOut(o) {
+  return { ...orderOut(o), payment_screenshot: o.payment_screenshot || '' };
 }
 
 app.post('/api/orders', uploadPayment.single('screenshot'), (req, res) => {
@@ -257,7 +419,7 @@ app.get('/api/admin/stats', requireAdmin, (req, res) => {
   const customers = db.prepare('SELECT COUNT(*) c FROM users WHERE is_admin = 0').get().c;
   const products = db.prepare('SELECT COUNT(*) c FROM products WHERE active = 1').get().c;
   const recent = db.prepare('SELECT * FROM orders ORDER BY id DESC LIMIT 6').all();
-  res.json({ orders, revenue, pending, customers, products, recent: recent.map(orderOut) });
+  res.json({ orders, revenue, pending, customers, products, recent: recent.map(adminOrderOut) });
 });
 
 app.get('/api/admin/orders', requireAdmin, (req, res) => {
@@ -268,7 +430,7 @@ app.get('/api/admin/orders', requireAdmin, (req, res) => {
   } else {
     rows = db.prepare('SELECT * FROM orders ORDER BY id DESC').all();
   }
-  res.json({ orders: rows.map(orderOut) });
+  res.json({ orders: rows.map(adminOrderOut) });
 });
 
 app.patch('/api/admin/orders/:id', requireAdmin, (req, res) => {

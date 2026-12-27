@@ -1,6 +1,7 @@
 const { DatabaseSync } = require('node:sqlite');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 
 const DATA_DIR = process.env.DATA_DIR ? require('path').resolve(process.env.DATA_DIR) : path.join(__dirname, 'data');
@@ -18,6 +19,7 @@ CREATE TABLE IF NOT EXISTS users (
   phone TEXT DEFAULT '',
   password_hash TEXT NOT NULL,
   is_admin INTEGER NOT NULL DEFAULT 0,
+  must_change_password INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -75,16 +77,74 @@ INSERT OR IGNORE INTO settings (key, value) VALUES
   ('store_note', 'Pay securely via any UPI app (GPay, PhonePe, Paytm). Upload your payment screenshot and we will confirm your order after verifying the payment.');
 `);
 
+// ---------- migrations ----------
+function hasColumn(table, column) {
+  return db.prepare(`PRAGMA table_info(${table})`).all().some(r => r.name === column);
+}
+if (!hasColumn('users', 'must_change_password')) {
+  db.exec('ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0');
+}
+
 // ---------- seed ----------
-function seed() {
-  const adminEmail = 'admin@mykala.store';
-  const hasAdmin = db.prepare('SELECT id FROM users WHERE email = ?').get(adminEmail);
-  if (!hasAdmin) {
-    db.prepare(
-      'INSERT INTO users (name, email, phone, password_hash, is_admin) VALUES (?, ?, ?, ?, 1)'
-    ).run('Store Admin', adminEmail, '', bcrypt.hashSync('admin123', 10));
+// There is deliberately NO default admin password in this repo.
+// Set ADMIN_EMAIL + ADMIN_PASSWORD in the environment before the first run,
+// or a random password is generated and printed to the server log exactly once.
+const MIN_ADMIN_PASSWORD = 12;
+const DEFAULT_ADMIN_EMAIL = 'admin@mykala.store';
+
+function seedAdmin() {
+  const email = String(process.env.ADMIN_EMAIL || DEFAULT_ADMIN_EMAIL).trim().toLowerCase();
+  const existingAdmin = db.prepare('SELECT id FROM users WHERE is_admin = 1').get();
+
+  if (existingAdmin) {
+    if (process.env.ADMIN_PASSWORD) {
+      console.log('MyKala: an admin account already exists — ADMIN_PASSWORD is only used on first run and was ignored.');
+    }
+    return;
   }
 
+  let password = process.env.ADMIN_PASSWORD ? String(process.env.ADMIN_PASSWORD) : '';
+  let generated = false;
+
+  if (password) {
+    if (password.length < MIN_ADMIN_PASSWORD) {
+      throw new Error(
+        `ADMIN_PASSWORD must be at least ${MIN_ADMIN_PASSWORD} characters (got ${password.length}). ` +
+        'Refusing to boot with a weak admin password.'
+      );
+    }
+  } else {
+    password = crypto.randomBytes(18).toString('base64url');
+    generated = true;
+  }
+
+  const hash = bcrypt.hashSync(password, 10);
+  const clash = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+
+  if (clash) {
+    // An account already uses this address — promote it rather than fail.
+    db.prepare('UPDATE users SET is_admin = 1, password_hash = ?, must_change_password = ? WHERE id = ?')
+      .run(hash, generated ? 1 : 0, clash.id);
+  } else {
+    db.prepare(
+      'INSERT INTO users (name, email, phone, password_hash, is_admin, must_change_password) VALUES (?, ?, ?, ?, 1, ?)'
+    ).run('Store Admin', email, '', hash, generated ? 1 : 0);
+  }
+
+  if (generated) {
+    const line = '─'.repeat(78);
+    console.log(line);
+    console.log('  MyKala: no admin account existed, so one was created with a random password.');
+    console.log(`  Admin email:    ${email}`);
+    console.log(`  Admin password: ${password}`);
+    console.log('  Shown ONCE — it is not written to any file in plain text.');
+    console.log('  Log in at /admin and change it right away (Settings → Admin password).');
+    console.log('  Prefer your own? Set ADMIN_EMAIL + ADMIN_PASSWORD before the first run.');
+    console.log(line);
+  }
+}
+
+function seedProducts() {
   const hasProducts = db.prepare('SELECT COUNT(*) AS c FROM products').get().c > 0;
   if (!hasProducts) {
     const insert = db.prepare(`
@@ -145,6 +205,7 @@ function seed() {
   }
 }
 
-seed();
+seedAdmin();
+seedProducts();
 
 module.exports = db;
