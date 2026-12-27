@@ -118,7 +118,7 @@ async function apiStatic(path, opts = {}) {
     const body = opts.body || {};
     if (!body.name?.trim()) throw new Error('Name is required');
     if (!body.email?.trim()) throw new Error('Email is required');
-    if (!body.password || body.password.length < 6) throw new Error('Password must be at least 6 characters');
+    if (!body.password || body.password.length < 8) throw new Error('Password must be at least 8 characters');
     const user = {
       id: Date.now(),
       name: body.name.trim(),
@@ -716,7 +716,7 @@ function authForm(mode) {
       <div class="field"><label>Full name</label><input id="aName" placeholder="Your name"></div>
       <div class="field"><label>Phone</label><input id="aPhone" placeholder="9876543210" maxlength="10" inputmode="numeric"></div>`}
       <div class="field"><label>Email</label><input id="aEmail" type="email" placeholder="you@email.com"></div>
-      <div class="field"><label>Password</label><input id="aPass" type="password" placeholder="${isLogin ? 'Your password' : 'At least 6 characters'}"></div>
+      <div class="field"><label>Password</label><input id="aPass" type="password" placeholder="${isLogin ? 'Your password' : 'At least 8 characters'}" autocomplete="${isLogin ? 'current-password' : 'new-password'}"></div>
       <button class="btn btn-dark btn-block" id="authBtn">${isLogin ? 'Log in' : 'Create account'}</button>
       <p class="auth-alt">${isLogin ? `New here? <a href="${withBase('/signup')}" data-link>Create an account</a>` : `Already have an account? <a href="${withBase('/login')}" data-link>Log in</a>`}</p>
       ${isLogin ? `<p class="auth-alt" style="font-size:0.8rem;color:var(--ink-faint)">Store owner? <a href="${withBase('/admin.html')}">Admin login →</a></p>` : ''}
@@ -773,12 +773,41 @@ async function viewAccount() {
     </div>
     <div class="section-head"><div><h2>My orders</h2><p>${orders.length} order${orders.length !== 1 ? 's' : ''} so far</p></div></div>
     ${orders.length ? orders.map(orderCardHtml).join('') : `<div class="empty-state"><div class="big">📦</div><h2>No orders yet</h2><p>Your orders will appear here.</p><a href="${withBase('/shop')}" data-link class="btn btn-dark">Start shopping</a></div>`}
+    ${state.staticMode ? '' : `
+    <div class="section-head" style="margin-top:48px"><div><h2>Password</h2><p>Keep your account secure</p></div></div>
+    <div class="panel" style="max-width:540px">
+      <div class="form-error" id="pwErr" style="display:none"></div>
+      <div class="field"><label>Current password</label><input id="pwCur" type="password" autocomplete="current-password"></div>
+      <div class="field"><label>New password</label><input id="pwNew" type="password" autocomplete="new-password" placeholder="At least 8 characters"></div>
+      <div class="field"><label>Confirm new password</label><input id="pwAgain" type="password" autocomplete="new-password"></div>
+      <button class="btn btn-dark" id="pwSave">Update password</button>
+    </div>`}
   </section>`;
   $('#logoutBtn').onclick = async () => {
     try { await api('/api/auth/logout', { method: 'POST' }); } catch (_) {}
     state.user = null;
     toast('Logged out. See you soon!');
     navigate('/');
+  };
+  const pwSave = $('#pwSave');
+  if (pwSave) pwSave.onclick = async () => {
+    const err = $('#pwErr');
+    err.style.display = 'none';
+    const next = $('#pwNew').value;
+    if (next !== $('#pwAgain').value) {
+      err.textContent = 'The new passwords do not match.';
+      err.style.display = 'block';
+      return;
+    }
+    try {
+      const { user } = await api('/api/auth/password', { method: 'POST', body: { current_password: $('#pwCur').value, new_password: next } });
+      state.user = user;
+      toast('Password updated ✓');
+      navigate('/account');
+    } catch (e) {
+      err.textContent = e.message;
+      err.style.display = 'block';
+    }
   };
 }
 

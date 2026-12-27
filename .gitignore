@@ -1,4 +1,14 @@
 node_modules/
+
+# runtime data: database, uploads, logs — never commit these
 /data/
 /uploads/
+*.db
+*.db-wal
+*.db-shm
 *.log
+
+# secrets
+.env
+.env.*
+!.env.example

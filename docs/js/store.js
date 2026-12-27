@@ -118,7 +118,7 @@ async function apiStatic(path, opts = {}) {
     const body = opts.body || {};
     if (!body.name?.trim()) throw new Error('Name is required');
     if (!body.email?.trim()) throw new Error('Email is required');
-    if (!body.password || body.password.length < 6) throw new Error('Password must be at least 6 characters');
+    if (!body.password || body.password.length < 8) throw new Error('Password must be at least 8 characters');
     const user = {
       id: Date.now(),
       name: body.name.trim(),
@@ -720,7 +720,7 @@ function authForm(mode) {
       <div class="field"><label>Full name</label><input id="aName" placeholder="Your name"></div>
       <div class="field"><label>Phone</label><input id="aPhone" placeholder="9876543210" maxlength="10" inputmode="numeric"></div>`}
       <div class="field"><label>Email</label><input id="aEmail" type="email" placeholder="you@email.com"></div>
-      <div class="field"><label>Password</label><input id="aPass" type="password" placeholder="${isLogin ? 'Your password' : 'At least 6 characters'}"></div>
+      <div class="field"><label>Password</label><input id="aPass" type="password" placeholder="${isLogin ? 'Your password' : 'At least 8 characters'}" autocomplete="${isLogin ? 'current-password' : 'new-password'}"></div>
       <button class="btn btn-dark btn-block" id="authBtn">${isLogin ? 'Log in' : 'Create account'}</button>
       <p class="auth-alt">${isLogin ? `New here? <a href="${withBase('/signup')}" data-link>Create an account</a>` : `Already have an account? <a href="${withBase('/login')}" data-link>Log in</a>`}</p>
       ${isLogin ? `<p class="auth-alt" style="font-size:0.8rem;color:var(--ink-faint)">Store owner? <a href="${withBase('/admin.html')}">Admin login →</a></p>` : ''}

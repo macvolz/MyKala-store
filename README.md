@@ -42,20 +42,18 @@ The database (`data/mykala.db`) is created and seeded automatically with 8 demo 
 
 ## 🌐 Put it online
 
-### GitHub Pages (static storefront demo — free)
+### GitHub Pages (static storefront demo) — private repo only
 
-The static site lives in the **`docs/`** folder (a publishable copy of `public/`).
+This repository is **private**, so GitHub Pages is not published from it (Pages needs a
+public repo on GitHub Free). The static copy in **`docs/`** is kept for local use:
+`npx serve docs` renders the full browse / cart / demo-checkout experience against
+`docs/data/catalog.json`.
 
-1. Merge this branch to `main`
-2. In the GitHub repo go to **Settings → Pages**
-3. Under **Build and deployment**:
-   - **Source:** Deploy from a branch
-   - **Branch:** `main` → `/docs` → **Save**
-4. Site URL: **https://macvolz.github.io/MyKala-store/**
+If you want that demo online again without exposing the server code, publish **only**
+`docs/` from a separate, minimal public repo — it contains no backend, no database and
+no credentials.
 
-The static site includes the full browse / cart / demo-checkout experience using `docs/data/catalog.json`. Live orders, admin, and UPI verification still need the Node server below.
-
-> When you change storefront files under `public/`, copy them into `docs/` (or re-run `cp -a public/. docs/ && cp docs/index.html docs/404.html`) before publishing.
+> When you change storefront files under `public/`, copy them into `docs/` (or re-run `cp -a public/. docs/ && cp docs/index.html docs/404.html`) to keep the two in sync.
 
 ### Render (full app with SQLite + uploads, ~$7/mo)
 
@@ -70,18 +68,33 @@ The static site includes the full browse / cart / demo-checkout experience using
 
 ## 🔑 Admin login
 
-```
-Email:    admin@mykala.store
-Password: admin123
+**No admin password is stored in this repository.** The admin account is created on the
+first run, from the environment:
+
+```bash
+cp .env.example .env        # then edit it
+# ADMIN_EMAIL=you@yourstore.com
+# ADMIN_PASSWORD=a-long-passphrase-at-least-12-chars
+npm start
 ```
 
-> ⚠️ Change this before going live (see below).
+- Set `ADMIN_PASSWORD` (12+ characters) and that is your password.
+- Leave it unset and MyKala generates a strong random password, prints it **once** in the
+  server log, and forces you to set your own at the first login.
+- On Render, `ADMIN_PASSWORD` is a `sync: false` env var — set it in the dashboard.
+- The env values are only read when **no** admin exists yet; later changes to `.env`
+  never overwrite a password you already set in the panel.
 
 ### Change the admin password
 
+Log in at `/admin` → **Settings → Admin password**. That's it — no SQL needed.
+Changing it signs out every other device. Forgot it? Reset from the server:
+
 ```bash
-node -e "const b=require('bcryptjs');const{DatabaseSync}=require('node:sqlite');new DatabaseSync('data/mykala.db').prepare('UPDATE users SET password_hash=? WHERE is_admin=1').run(b.hashSync('YOUR_NEW_PASSWORD',10))"
+node -e "const b=require('bcryptjs');const{DatabaseSync}=require('node:sqlite');new DatabaseSync('data/mykala.db').prepare(\"UPDATE users SET password_hash=?, must_change_password=1 WHERE is_admin=1\").run(b.hashSync('YOUR_NEW_PASSWORD',10))"
 ```
+
+Customers can change their own password from **My Account**.
 
 ## 📁 Structure
 
@@ -93,11 +106,29 @@ public/admin.html    Admin panel (js/admin.js, css/admin.css)
 public/images/       Product & hero photography
 uploads/             Admin-uploaded product photos + payment screenshots (gitignored)
 data/                SQLite database (gitignored)
+.env                 Your secrets — admin email/password (gitignored, see .env.example)
 ```
 
-## 🛡️ Security notes
+## 🛡️ Security
 
-- Passwords hashed with bcrypt
-- HttpOnly session cookies; admin APIs gated behind an admin check
-- Image-only uploads, 8 MB limit, randomized filenames
-- Order totals recalculated from the database on the server
+- **No credentials in the source.** Admin comes from `ADMIN_EMAIL` / `ADMIN_PASSWORD`, or a
+  random one-time password that must be changed at first login.
+- Passwords hashed with bcrypt; customers need 8+ characters, admins 12+.
+- Sessions: 32-byte random tokens, `HttpOnly` + `SameSite=Lax` cookies, `Secure` when
+  served over HTTPS, expiring after `SESSION_DAYS` (default 30). Changing a password
+  revokes every other session for that account.
+- Login throttling: 8 failed attempts per IP per 15 minutes, then `429`.
+- Admin APIs require `is_admin`; signup can never create an admin.
+- **Payment screenshots are private**: `/uploads/payments/*` requires login and is limited
+  to the order's owner or an admin. Product photos stay public.
+- Security headers (`nosniff`, `Referrer-Policy`, `Permissions-Policy`, HSTS over HTTPS).
+- Image-only uploads, 8 MB limit, randomized filenames.
+- Order totals recalculated from the database on the server.
+
+### Keep it private
+
+- The repo is **private**. `.env`, `data/`, `uploads/` and `*.db` are gitignored — keep
+  them that way; a committed `.env` or DB dump leaks real customer data.
+- Rotate `ADMIN_PASSWORD` if it has ever been pushed, pasted into a chat, or logged.
+- Add `X-Frame-Options: DENY` and a CSP at your proxy (nginx/caddy/Render) in production.
+  It is intentionally not set in the app so the store can be previewed inside an iframe.

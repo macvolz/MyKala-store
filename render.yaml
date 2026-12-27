@@ -15,6 +15,14 @@ services:
         value: /opt/render/mykala-data
       - key: UPLOAD_DIR
         value: /opt/render/mykala-data/uploads
+      - key: ADMIN_EMAIL
+        value: you@yourstore.com
+      # Set this in the Render dashboard (Blueprint will prompt for it).
+      # Without it, a random admin password is generated and printed once in the logs.
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SESSION_DAYS
+        value: 30
     disks:
       - name: mykala-data
         mountPath: /opt/render/mykala-data
